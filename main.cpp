@@ -20,6 +20,11 @@
 #include <set>
 #include <map>
 #include <array>
+#include <algorithm>
+#include <cmath>
+#include <cctype>
+#include <limits>
+#include <vector>
 
 #ifdef GEODE_IS_ANDROID64
 #include <dlfcn.h>
@@ -122,7 +127,9 @@ static bool normalCBS = false; // the game's own click settings for this level
 static bool normalCOS = false;
 
 static bool cheating() {
-    return flag("nomirror") || flag("hitboxes") || flag("layout") || flag("noclip") || flag("stepper") || speed() != 1.f || tps() != 240 || g_mode != Mode::Off;
+    return flag("nomirror") || flag("hitboxes") || flag("layout") ||
+        flag("noclip") || flag("stepper") || speed() != 1.f ||
+        tps() != 240 || g_mode != Mode::Off;
 }
 
 
@@ -136,10 +143,46 @@ static void writeInputs(std::ostream& out) {
     }
 }
 
-static void readInputs(std::istream& in) {
-    macro.clear();
-    Input i;
-    while (in >> i.tick >> i.button >> i.down >> i.p1 >> i.x >> i.y >> i.vy) macro.push_back(i);
+static bool readInputs(std::istream& in) {
+    // Parse into a temporary vector so a bad import never destroys the
+    // currently loaded macro. Keep limits to reject malformed/oversized data.
+    constexpr size_t maxInputs = 1'000'000;
+    constexpr float maxCoordinate = 10'000'000.f;
+    constexpr double maxVelocity = 1'000'000.0;
+    std::vector<Input> parsed;
+    Input i{};
+    int down = 0;
+    int p1 = 0;
+    int previousTick = -1;
+
+    while (true) {
+        if (!(in >> i.tick)) {
+            if (in.eof()) break;
+            return false;
+        }
+        if (!(in >> i.button >> down >> p1 >> i.x >> i.y >> i.vy)) return false;
+
+        if (i.tick < 0 || i.tick < previousTick ||
+            i.button < 0 || i.button > 255 ||
+            (down != 0 && down != 1) || (p1 != 0 && p1 != 1) ||
+            !std::isfinite(i.x) || !std::isfinite(i.y) ||
+            !std::isfinite(i.vy) ||
+            std::abs(i.x) > maxCoordinate ||
+            std::abs(i.y) > maxCoordinate ||
+            std::abs(i.vy) > maxVelocity ||
+            parsed.size() >= maxInputs) {
+            return false;
+        }
+
+        i.down = down != 0;
+        i.p1 = p1 != 0;
+        previousTick = i.tick;
+        parsed.push_back(i);
+    }
+
+    if (parsed.empty()) return false;
+    macro = std::move(parsed);
+    return true;
 }
 
 static std::string levelKey(GJGameLevel* level) {
@@ -345,7 +388,11 @@ protected:
         if (!m_combining && g_unsaved && !macro.empty() && !confirm("use" + name, "Not saved! Tap again to discard")) return;
         auto backup = macro;
         std::ifstream in(macroFile(level(), name));
-        readInputs(in);
+        if (!in || !readInputs(in)) {
+            macro = std::move(backup);
+            m_combining = false;
+            return note("That saved macro is invalid or unreadable", false);
+        }
         g_mode = Mode::Off;
         if (m_combining) {
             auto other = macro;
@@ -462,10 +509,9 @@ protected:
                 std::ifstream file(path);
                 if (!file) return note("Could not read that file", false);
                 auto backup = macro;
-                readInputs(file);
-                if (macro.empty()) {
-                    macro = backup;
-                    return note("That file is not a LolBot macro", false);
+                if (!readInputs(file)) {
+                    macro = std::move(backup);
+                    return note("Clipboard does not contain a valid macro", false);
                 }
                 g_mode = Mode::Off;
                 macroLevel = key;
@@ -807,7 +853,19 @@ class $modify(HackPlayLayer, PlayLayer) {
         CCMenu* startMenu = nullptr;
         std::vector<StartPosObject*> starts;
         int start = -1;
+        // Original object/glow/color opacity values while Layout mode is on.
+        std::map<GameObject*, std::array<GLubyte, 3>> decorationOpacity;
     };
+
+    void restoreDecorationOpacity() {
+        for (auto const& [object, opacity] : m_fields->decorationOpacity) {
+            if (!object) continue;
+            object->setOpacity(opacity[0]);
+            if (object->m_glowSprite) object->m_glowSprite->setOpacity(opacity[1]);
+            if (object->m_colorSprite) object->m_colorSprite->setOpacity(opacity[2]);
+        }
+        m_fields->decorationOpacity.clear();
+    }
 
     // Practice fix: remember the exact player state at each checkpoint while recording
     void storeCheckpoint(CheckpointObject* checkpoint) {
@@ -985,6 +1043,9 @@ class $modify(HackPlayLayer, PlayLayer) {
         m_fields->boxes->clear();
         bool boxes = flag("hitboxes");
         bool layout = flag("layout");
+        if (!layout && !m_fields->decorationOpacity.empty()) {
+            restoreDecorationOpacity();
+        }
         if ((!boxes && !layout) || !m_player1 || !m_objects) return;
 
         float center = m_player1->getPositionX();
@@ -993,6 +1054,11 @@ class $modify(HackPlayLayer, PlayLayer) {
             auto type = object->m_objectType;
             if (type == GameObjectType::Decoration) {
                 if (!layout) continue;
+                m_fields->decorationOpacity.try_emplace(object, std::array<GLubyte, 3>{
+                    object->getOpacity(),
+                    object->m_glowSprite ? object->m_glowSprite->getOpacity() : static_cast<GLubyte>(255),
+                    object->m_colorSprite ? object->m_colorSprite->getOpacity() : static_cast<GLubyte>(255)
+                });
                 object->setOpacity(0);
                 if (object->m_glowSprite) object->m_glowSprite->setOpacity(0);
                 if (object->m_colorSprite) object->m_colorSprite->setOpacity(0);
@@ -1021,6 +1087,7 @@ class $modify(HackPlayLayer, PlayLayer) {
     }
 
     void resetLevel() {
+        restoreDecorationOpacity();
         g_recentClicks.clear();
         g_totalClicks = 0;
         g_holding = false;
@@ -1109,6 +1176,7 @@ class $modify(HackPlayLayer, PlayLayer) {
 
     void onQuit() {
         g_mode = Mode::Off;
+        restoreDecorationOpacity();
         PlayLayer::onQuit();
     }
 };
